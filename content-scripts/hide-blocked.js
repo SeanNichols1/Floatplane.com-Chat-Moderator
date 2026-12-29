@@ -26,15 +26,23 @@
     return false;
   }
 
-  // Normalize for comparisons
+  // Normalize for comparisons. The chat writes a mention as "@Name", so people copy it into the block list like that.
   function normalizeName(name) {
-    return (name || "").trim().toLowerCase();
+    return (name || "").trim().replace(/^@/, "").toLowerCase();
   }
 
   // Find username element inside a chat message node. Use flexible selector:
   // look for descendant elements whose class contains "chatUsername" (as observed on Floatplane)
   function findUsernameElement(messageNode) {
     return messageNode.querySelector('[class*="chatUsername"]') || null;
+  }
+
+  // The element around the messages can match the message selector too. It is not a message:
+  // hiding it would hide everybody.
+  function isMessageList(node) {
+    const names = new Set([...node.querySelectorAll('[class*="chatMessage"]')].map(findUsernameElement));
+    names.delete(null);
+    return names.size > 1;
   }
 
   // Determine whether a message node is from staff/moderator
@@ -65,6 +73,10 @@
 
   // Check a single message node and hide/show depending on blockListSet and staffFilter flag
   function checkAndApplyToMessage(messageNode, blockListSet, staffFilterOn) {
+    if (isMessageList(messageNode)) {
+      unhideMessage(messageNode);
+      return;
+    }
     const userEl = findUsernameElement(messageNode);
     if (!userEl) return;
     const username = normalizeName(userEl.textContent || userEl.innerText || "");
@@ -96,15 +108,18 @@
     messageNodes.forEach((msg) => checkAndApplyToMessage(msg, blockListSet, staffFilterOn));
   }
 
-  // Count whether any staff messages currently exist (used to decide whether to revert staff filter)
-  function hasStaffMessages() {
+  // Whether the chat has messages but none from staff (used to decide whether to revert staff filter).
+  // A page without a chat, a chat without messages yet and a tab that is not in view don't count.
+  function isStaffMissing() {
     const liveWrapper = document.querySelector(".live-chat-wrapper");
-    if (!liveWrapper) return false;
+    if (!liveWrapper || document.hidden) return false;
     const messageNodes = liveWrapper.querySelectorAll('[class*="chatMessage"], [class*="_chatMessage"]');
+    let hasMessages = false;
     for (const msg of messageNodes) {
-      if (isStaffMessage(msg)) return true;
+      if (isStaffMessage(msg)) return false;
+      if (findUsernameElement(msg)) hasMessages = true;
     }
-    return false;
+    return hasMessages;
   }
 
   // Helper: detect visibility of an element
@@ -153,10 +168,9 @@
       if (staffExistenceTimer) clearTimeout(staffExistenceTimer);
       staffExistenceTimer = setTimeout(async () => {
         staffExistenceTimer = null;
-        // if staff-only mode is on but no staff messages exist, turn it off and write a message
+        // if staff-only mode is on but the chat has no staff messages, turn it off and write a message
         if (lastStaffFilter) {
-          const exists = hasStaffMessages();
-          if (!exists && typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+          if (isStaffMissing() && typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
             try {
               const reason = "No staff messages present; staff filter reverted to Off.";
               // write both flag and human-readable reason so the popup can show it
@@ -184,6 +198,11 @@
             nested.forEach(n => checkAndApplyToMessage(n, blockListSet, staffFilterOn));
           });
         }
+        // check the row around the change again: the site may re-use a row for another person
+        let el = m.type === "characterData" ? m.target.parentElement : m.target;
+        for (; el && el !== liveWrapper; el = el.parentElement) {
+          if (el.matches('[class*="chatMessage"]')) checkAndApplyToMessage(el, blockListSet, staffFilterOn);
+        }
         // handle removed nodes -> schedule a staff existence check because staff messages might have been removed
         if (m.removedNodes && m.removedNodes.length) {
           scheduleStaffExistenceCheck();
@@ -192,7 +211,7 @@
       // also schedule a check after processing additions
       scheduleStaffExistenceCheck();
     });
-    observer.observe(liveWrapper, { childList: true, subtree: true });
+    observer.observe(liveWrapper, { childList: true, subtree: true, characterData: true });
     return observer;
   }
 
@@ -213,8 +232,8 @@
     // initial scan
     scanExistingMessages(normalizedSet, lastStaffFilter);
 
-    // If staff-only is on but no staff messages exist, switch it off so the popup button reverts to off
-    if (lastStaffFilter && !hasStaffMessages()) {
+    // If staff-only is on but the chat has no staff messages, switch it off so the popup button reverts to off
+    if (lastStaffFilter && isStaffMissing()) {
       if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
         try {
           const reason = "No staff messages present; staff filter reverted to Off.";
@@ -250,17 +269,15 @@
     });
   }
 
-  // Try repeatedly until .live-chat-wrapper is present (page might load asynchronously)
-  const maxAttempts = 40;
-  let attempt = 0;
+  // Keep looking for a .live-chat-wrapper: the page loads it later, and moving to a(nother) stream
+  // brings a new one without a page load
+  let currentWrapper = null;
   const trySetup = async () => {
-    attempt++;
     const wrapper = document.querySelector(".live-chat-wrapper");
-    if (wrapper) {
-      await applyBlockListAndFilter();
-    } else if (attempt < maxAttempts) {
-      setTimeout(trySetup, 500);
-    }
+    if (wrapper === currentWrapper) return;
+    currentWrapper = wrapper;
+    if (wrapper) await applyBlockListAndFilter();
   };
   trySetup();
+  setInterval(trySetup, 500);
 })();
