@@ -51,6 +51,14 @@ async function saveBlockList(list) {
   }
 }
 
+// Same person: ignore case, spaces around the name and the "@" of a mention, like the content script does
+function sameName(a, b) {
+  const normalize = (name) => name.trim().replace(/^@/, "").toLowerCase();
+  return normalize(a) === normalize(b);
+}
+
+let removing = Promise.resolve();
+
 async function renderBlockList() {
   const ul = document.getElementById("blockList");
   ul.textContent = "";
@@ -62,17 +70,24 @@ async function renderBlockList() {
     ul.appendChild(li);
     return;
   }
-  list.forEach((item, idx) => {
+  list.forEach((item) => {
     const li = document.createElement("li");
     li.textContent = item;
     const remove = document.createElement("button");
     remove.textContent = "Remove";
     remove.style.marginLeft = "8px";
     remove.onclick = async () => {
-      const current = await loadBlockList();
-      current.splice(idx, 1);
-      await saveBlockList(current);
-      await renderBlockList();
+      // The row stays until the list is drawn again. If it went away at once, the next name would move
+      // under the pointer, and a double-click would remove that one too.
+      remove.disabled = true;
+      remove.textContent = "Removed";
+      li.style.opacity = "0.5";
+      // one after the other, or quick clicks would each save a list that still has the other's name
+      removing = removing.then(async () => {
+        const current = await loadBlockList();
+        await saveBlockList(current.filter((name) => !sameName(name, item)));
+      });
+      await removing;
     };
     li.appendChild(remove);
     ul.appendChild(li);
@@ -84,8 +99,9 @@ async function addBlockItem() {
   const input = document.getElementById("blockInput");
   const value = (input.value || "").trim();
   if (!value) return;
+  await removing;
   const list = await loadBlockList();
-  list.push(value);
+  if (!list.some((name) => sameName(name, value))) list.push(value);
   await saveBlockList(list);
   input.value = "";
   await renderBlockList();
@@ -100,19 +116,21 @@ async function clearBlockList() {
 // Staff filter toggle (persists in cookie) - independent of block list
 // Now also mirrors the flag into chrome.storage.local as "staff_filter_on" (boolean)
 // so content scripts can read it.
+let filterOn = false; // what the button shows; the cookie can't be read back when cookies are blocked
+
 function isFilterOn() {
-  return getCookie(FILTER_COOKIE) === "1";
+  return filterOn;
 }
 
 function setFilterOn(on) {
+  filterOn = !!on;
   // keep cookie for UI/persistence in popup page
   setCookie(FILTER_COOKIE, on ? "1" : "0", 365);
 
   // mirror into extension storage so content scripts can read it
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
     try {
-      // clear any previous reason message when user manually changes the setting
-      chrome.storage.local.set({ staff_filter_on: !!on, staff_filter_message: "" }, () => {
+      chrome.storage.local.set({ staff_filter_on: !!on }, () => {
         // update UI after storage saved
         updateFilterButtonUI();
         showStatusMessage(""); // clear status in popup immediately
@@ -174,12 +192,14 @@ function showStatusMessage(msg, ttl = 5000) {
   }, ttl);
 }
 
-// Reload the first matching floatplane.com tab (not the popup).
-function reloadFloatplaneTab() {
+// Reload the floatplane.com tab in view, or else the first matching one (not the popup).
+async function reloadFloatplaneTab() {
   if (typeof chrome === "undefined" || !chrome.tabs || !chrome.tabs.query) {
-    showStatusMessage('Tabs API unavailable — grant "tabs" permission and reload the extension.');
+    showStatusMessage('Tabs API unavailable â€” grant "tabs" permission and reload the extension.');
     return;
   }
+
+  const [tabInView] = await chrome.tabs.query({ active: true, currentWindow: true, url: '*://*.floatplane.com/*' });
 
   // query for any tab that matches floatplane domain
   chrome.tabs.query({ url: '*://*.floatplane.com/*' }, (tabs) => {
@@ -187,8 +207,8 @@ function reloadFloatplaneTab() {
       showStatusMessage('No floatplane tab found');
       return;
     }
-    // reload the first found tab (you can change to reload all if desired)
-    const tab = tabs[0];
+    // reload the tab in view or the first found tab (you can change to reload all if desired)
+    const tab = tabInView || tabs[0];
     chrome.tabs.reload(tab.id, {}, () => {
       if (chrome.runtime.lastError) {
         showStatusMessage('Failed to reload tab: ' + chrome.runtime.lastError.message);
@@ -206,16 +226,9 @@ if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged)
       if (changes.staff_filter_on) {
         const newVal = Boolean(changes.staff_filter_on.newValue);
         // ensure cookie matches storage and update UI
+        filterOn = newVal;
         setCookie(FILTER_COOKIE, newVal ? "1" : "0", 365);
         updateFilterButtonUI();
-      }
-      if (changes.staff_filter_message) {
-        const message = changes.staff_filter_message.newValue || "";
-        if (message) {
-          showStatusMessage(message);
-        } else {
-          showStatusMessage("");
-        }
       }
     }
   });
@@ -240,6 +253,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // initialize staff UI from storage if present (storage preferred)
   try {
     const stored = await getStoredStaffFilter();
+    filterOn = stored;
     // ensure cookie reflects stored value too
     setCookie(FILTER_COOKIE, stored ? "1" : "0", 365);
   } catch (e) {
