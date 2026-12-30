@@ -40,9 +40,7 @@
   // The element around the messages can match the message selector too. It is not a message:
   // hiding it would hide everybody.
   function isMessageList(node) {
-    const names = new Set([...node.querySelectorAll('[class*="chatMessage"]')].map(findUsernameElement));
-    names.delete(null);
-    return names.size > 1;
+    return [...node.querySelectorAll('[class*="chatMessage"]')].some(findUsernameElement);
   }
 
   // Determine whether a message node is from staff/moderator
@@ -108,18 +106,21 @@
     messageNodes.forEach((msg) => checkAndApplyToMessage(msg, blockListSet, staffFilterOn));
   }
 
-  // Whether the chat has messages but none from staff (used to decide whether to revert staff filter).
-  // A page without a chat, a chat without messages yet and a tab that is not in view don't count.
-  function isStaffMissing() {
-    const liveWrapper = document.querySelector(".live-chat-wrapper");
-    if (!liveWrapper || document.hidden) return false;
-    const messageNodes = liveWrapper.querySelectorAll('[class*="chatMessage"], [class*="_chatMessage"]');
-    let hasMessages = false;
-    for (const msg of messageNodes) {
-      if (isStaffMessage(msg)) return false;
-      if (findUsernameElement(msg)) hasMessages = true;
-    }
-    return hasMessages;
+  // Staff-only mode with nobody from staff in the chat would just look broken, so say why it is empty.
+  // Done with an attribute and CSS: the page's own code manages the elements in the chat.
+  const NOTE_ATTRIBUTE = "data-no-staff-messages";
+  const noteStyle = document.createElement("style");
+  noteStyle.textContent = `.live-chat-wrapper[${NOTE_ATTRIBUTE}] [class*="chatMessageList"] > .chat-message-list::before {
+    content: "Staff messages only is on. No staff messages yet.";
+    display: block; padding: 12px; text-align: center; color: #363a40;
+  }
+  .live-chat-wrapper.theme-dark[${NOTE_ATTRIBUTE}] [class*="chatMessageList"] > .chat-message-list::before { color: #ccc; }`;
+  document.documentElement.appendChild(noteStyle);
+
+  function updateNoStaffNote(liveWrapper, staffFilterOn) {
+    const messageNodes = [...liveWrapper.querySelectorAll('[class*="chatMessage"]')];
+    if (staffFilterOn && !messageNodes.some(isStaffMessage)) liveWrapper.setAttribute(NOTE_ATTRIBUTE, "1");
+    else liveWrapper.removeAttribute(NOTE_ATTRIBUTE);
   }
 
   // Helper: detect visibility of an element
@@ -158,30 +159,37 @@
     return false;
   }
 
+  // Hiding a message makes the chat shorter, which moves its scroll position up a bit. Floatplane can take that
+  // for the user scrolling up: it stops following the chat and shows its "Scroll to bottom" button.
+  // So when that button comes up and the user did not scroll, press it.
+  let lastUserScroll = -Infinity;
+  let pointerHeld = false; // dragging the scroll bar
+  const inChat = (e) => e.target instanceof Element && e.target.closest(".live-chat-wrapper");
+  const noteUserScroll = (e) => { if (inChat(e)) lastUserScroll = Date.now(); };
+  const onUserInput = (type, fn) => document.addEventListener(type, fn, { capture: true, passive: true });
+  onUserInput("wheel", (e) => { if (e.deltaY < 0) noteUserScroll(e); });
+  onUserInput("touchmove", noteUserScroll);
+  onUserInput("keydown", (e) => {
+    if (["PageUp", "ArrowUp", "Home", " "].includes(e.key) && !e.target.closest?.("input, textarea")) noteUserScroll(e);
+  });
+  // a press also counts by itself: opening the moderator buttons of a message pauses the chat on purpose
+  onUserInput("pointerdown", (e) => { noteUserScroll(e); pointerHeld = Boolean(inChat(e)); });
+  onUserInput("pointerup", () => { pointerHeld = false; });
+  onUserInput("pointermove", (e) => { if (!e.buttons) pointerHeld = false; }); // the scroll bar sends no pointerup
+
+  function keepFollowing(liveWrapper) {
+    new MutationObserver((mutations) => {
+      const stopped = mutations.some(({ target }) =>
+        target.matches('[class*="scrollButton"]') && !target.matches('[class*="buttonHidden"]'));
+      if (stopped && !pointerHeld && Date.now() - lastUserScroll > 1000) clickScrollButtonIfVisible();
+    }).observe(liveWrapper, { subtree: true, attributes: true, attributeFilter: ["class"] });
+  }
+
   // Setup mutation observer to catch newly added messages
   function observeNewMessages(blockListSet, staffFilterOn) {
     const liveWrapper = document.querySelector(".live-chat-wrapper");
     if (!liveWrapper) return null;
-    let staffExistenceTimer = null;
-
-    const scheduleStaffExistenceCheck = async () => {
-      if (staffExistenceTimer) clearTimeout(staffExistenceTimer);
-      staffExistenceTimer = setTimeout(async () => {
-        staffExistenceTimer = null;
-        // if staff-only mode is on but the chat has no staff messages, turn it off and write a message
-        if (lastStaffFilter) {
-          if (isStaffMissing() && typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-            try {
-              const reason = "No staff messages present; staff filter reverted to Off.";
-              // write both flag and human-readable reason so the popup can show it
-              chrome.storage.local.set({ staff_filter_on: false, staff_filter_message: reason });
-            } catch (e) {
-              // ignore
-            }
-          }
-        }
-      }, 200);
-    };
+    updateNoStaffNote(liveWrapper, staffFilterOn);
 
     const observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
@@ -203,13 +211,8 @@
         for (; el && el !== liveWrapper; el = el.parentElement) {
           if (el.matches('[class*="chatMessage"]')) checkAndApplyToMessage(el, blockListSet, staffFilterOn);
         }
-        // handle removed nodes -> schedule a staff existence check because staff messages might have been removed
-        if (m.removedNodes && m.removedNodes.length) {
-          scheduleStaffExistenceCheck();
-        }
       }
-      // also schedule a check after processing additions
-      scheduleStaffExistenceCheck();
+      updateNoStaffNote(liveWrapper, staffFilterOn);
     });
     observer.observe(liveWrapper, { childList: true, subtree: true, characterData: true });
     return observer;
@@ -231,20 +234,6 @@
 
     // initial scan
     scanExistingMessages(normalizedSet, lastStaffFilter);
-
-    // If staff-only is on but the chat has no staff messages, switch it off so the popup button reverts to off
-    if (lastStaffFilter && isStaffMissing()) {
-      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-        try {
-          const reason = "No staff messages present; staff filter reverted to Off.";
-          chrome.storage.local.set({ staff_filter_on: false, staff_filter_message: reason });
-          // we'll return early; storage.onChanged listener will call applyBlockListAndFilter again
-          return;
-        } catch (e) {
-          // ignore and continue
-        }
-      }
-    }
 
     // If the staff filter was toggled by the user (on or off), ensure the chat is scrolled to bottom or click the scroll button if visible.
     if (staffToggled) {
@@ -276,7 +265,9 @@
     const wrapper = document.querySelector(".live-chat-wrapper");
     if (wrapper === currentWrapper) return;
     currentWrapper = wrapper;
-    if (wrapper) await applyBlockListAndFilter();
+    if (!wrapper) return;
+    keepFollowing(wrapper);
+    await applyBlockListAndFilter();
   };
   trySetup();
   setInterval(trySetup, 500);

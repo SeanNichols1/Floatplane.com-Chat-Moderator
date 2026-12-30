@@ -57,13 +57,20 @@ class El {
   }
   querySelectorAll(s) { return this.children.flatMap((c) => [...(c.matches(s) ? [c] : []), ...c.querySelectorAll(s)]); }
   querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+  closest(s) { for (let el = this; el; el = el.parentElement) if (el.matches(s)) return el; return null; }
+  setClass(c) { this.className = c; this.page.changed({ type: "attributes", target: this }); }
+  get offsetParent() { return this.page.body; }
+  getClientRects() { return [{}]; }
+  dispatchEvent() { this.click(); }
   scrollTo() {}
   addEventListener(type, fn) { this.listeners[type] = fn; }
-  click(detail = 1) { const e = { detail }; if (this.onclick) this.onclick(e); if (this.listeners.click) this.listeners.click(e); }
+  click() { const e = {}; if (this.onclick) this.onclick(e); if (this.listeners.click) this.listeners.click(e); }
 }
 
 class Page {
-  constructor() { this.observers = new Set(); this.body = new El(this); this.hidden = false; }
+  constructor() { this.observers = new Set(); this.body = new El(this); this.input = {}; }
+  // something the user does on the page
+  user(type, target, event = {}) { this.input[type]({ target, ...event }); }
   changed(record) { for (const o of this.observers) if (o.root.contains(record.target)) o.report(record); }
   globals() {
     const page = this;
@@ -77,11 +84,12 @@ class Page {
       }
     }
     const document = {
-      get hidden() { return page.hidden; },
+      documentElement: new El(page),
+      addEventListener: (type, fn) => { page.input[type] = fn; },
       querySelector: (s) => page.body.querySelector(s),
       createElement: () => new El(page),
     };
-    return { MutationObserver, HTMLElement: El, document, console };
+    return { MutationObserver, HTMLElement: El, Element: El, MouseEvent: class {}, window: {}, document, console };
   }
 }
 
@@ -120,7 +128,7 @@ class Browser {
   async openPage(chat) {
     const page = new Page();
     if (chat) page.body.appendChild(chat.on(page));
-    vm.runInNewContext(read("content-scripts/hide-blocked.js").toString(), { ...page.globals(), ...this.clock.api, chrome: this.chrome() });
+    vm.runInNewContext(read("content-scripts/hide-blocked.js").toString(), { ...page.globals(), ...this.clock.api, Date: { now: () => this.clock.now }, chrome: this.chrome() });
     await this.clock.pass(1000);
     return page;
   }
@@ -143,7 +151,7 @@ class Browser {
       toggleStaff: async () => { ids.btnStaffToggle.click(); await this.clock.pass(500); },
       reload: async () => { ids.btnReload.click(); await settle(); },
       add: async (name) => { ids.blockInput.value = name; ids.btnAddBlock.click(); await settle(); },
-      remove: async (row, detail) => { rows()[row].children[0].click(detail); await settle(); },
+      remove: async (row) => { rows()[row].children[0].click(); await settle(); },
       names: () => rows().map((li) => li.text),
     };
   }
@@ -172,6 +180,8 @@ class Chat {
     el.text = name;
     this.page.changed({ type: "characterData", target: { parentElement: el } });
   }
+  // the note that explains an empty chat (drawn with CSS)
+  note() { return this.wrapper.getAttribute("data-no-staff-messages") !== null; }
   visible() {
     const shown = (el) => !el || (el.style.display !== "none" && shown(el.parentElement));
     return this.list.children.filter(shown).map((row) => row.textContent);
@@ -221,6 +231,7 @@ test("a row that is re-used for another person is checked again", async () => {
 test("blocking one person never hides the whole list", async () => {
   const b = new Browser({ block_list: ["troll"] }), chat = new Chat("_chatMessages_1").say("troll");
   await b.openPage(chat);
+  assert.notStrictEqual(chat.list.style.display, "none"); // not even while that person is the only one in it
   chat.say("anna");
   await settle();
   assert.deepStrictEqual(chat.visible(), ["anna"]);
@@ -228,23 +239,24 @@ test("blocking one person never hides the whole list", async () => {
   assert.deepStrictEqual(chat.visible(), ["anna"]);
 });
 
-test("staff only: still switches itself off, with a note, when nobody from staff is in the chat", async () => {
+test("staff only: stays on, with a note in the chat until somebody from staff writes", async () => {
   const b = new Browser(), chat = new Chat().say("anna");
   await b.openPage(chat);
   const popup = await b.openPopup();
+  assert.strictEqual(chat.note(), false);
   await popup.toggleStaff();
-  assert.strictEqual(popup.staffButton(), "Staff Messages Only: Off");
-  assert.match(popup.note(), /No staff messages present/);
-  assert.deepStrictEqual(chat.visible(), ["anna"]);
-});
-
-test("staff only: stays on in a chat that has no messages yet", async () => {
-  const b = new Browser({ staff_filter_on: true }), chat = new Chat();
-  await b.openPage(chat);
-  chat.say("mod", STAFF).say("anna");
+  chat.say("ben");
   await b.clock.pass(1000);
-  assert.strictEqual(b.data.staff_filter_on, true);
-  assert.deepStrictEqual(chat.visible(), ["mod"]);
+  assert.strictEqual(popup.staffButton(), "Staff Messages Only: On");
+  assert.deepStrictEqual([chat.visible(), chat.note()], [[], true]);
+  chat.say("mod", STAFF).say("cara");
+  await b.clock.pass(1000);
+  assert.deepStrictEqual([chat.visible(), chat.note()], [["mod"], false]);
+  chat.list.children[2].remove();
+  await settle();
+  assert.strictEqual(chat.note(), true);
+  await popup.toggleStaff();
+  assert.deepStrictEqual([chat.visible(), chat.note()], [["anna", "ben", "cara"], false]);
 });
 
 test("staff only: a page without a chat doesn't switch it off", async () => {
@@ -262,16 +274,24 @@ test("staff only: a page without a chat doesn't switch it off", async () => {
   assert.strictEqual(b.data.staff_filter_on, true);
 });
 
-test("staff only: a tab that isn't in view doesn't switch it off", async () => {
-  const b = new Browser(), inView = new Chat().say("mod", STAFF).say("anna"), other = new Chat().say("ben");
-  await b.openPage(inView);
-  (await b.openPage(other)).hidden = true;
-  const popup = await b.openPopup();
-  await popup.toggleStaff();
-  other.say("cara");
-  await b.clock.pass(1000);
-  assert.strictEqual(popup.staffButton(), "Staff Messages Only: On");
-  assert.deepStrictEqual(inView.visible(), ["mod"]);
+test("the chat keeps following new messages, unless the user scrolls up", async () => {
+  const b = new Browser(), chat = new Chat(), page = await b.openPage(chat);
+  const button = chat.wrapper.appendChild(new El(page, "_scrollButton_1 _buttonHidden_1"));
+  let presses = 0;
+  button.onclick = () => { presses++; button.setClass("_scrollButton_1 _buttonHidden_1"); };
+  const stops = async () => { presses = 0; button.setClass("_scrollButton_1"); await settle(); return presses === 0; };
+  assert.strictEqual(await stops(), false);
+  page.user("wheel", chat.list, { deltaY: 100 }); // down
+  page.user("wheel", page.body, { deltaY: -100 }); // not in the chat
+  assert.strictEqual(await stops(), false);
+  page.user("wheel", chat.list, { deltaY: -100 });
+  assert.strictEqual(await stops(), true);
+  await b.clock.pass(5000);
+  page.user("pointerdown", chat.list); // holds the scroll bar for a while
+  await b.clock.pass(5000);
+  assert.strictEqual(await stops(), true);
+  page.user("pointermove", page.body, { buttons: 0 });
+  assert.strictEqual(await stops(), false);
 });
 
 test('"@Name" blocks Name', async () => {
@@ -292,10 +312,19 @@ test("block list: a name is listed once, and Remove unblocks it", async () => {
 test("block list: Remove takes away the name on its own row", async () => {
   const b = new Browser({ block_list: ["one", "two", "three", "four"] }), popup = await b.openPopup(), otherWindow = await b.openPopup();
   await popup.remove(0);
-  await popup.remove(0, 2); // the second click of a double-click lands on the next row
   assert.deepStrictEqual(b.data.block_list, ["two", "three", "four"]);
   await otherWindow.remove(2); // still shows all four
   assert.deepStrictEqual(b.data.block_list, ["two", "four"]);
+});
+
+test("block list: every quick click on Remove counts, and a double-click takes away one name", async () => {
+  const b = new Browser({ block_list: ["one", "two", "three", "four"] }), popup = await b.openPopup();
+  await Promise.all([popup.remove(0), popup.remove(1), popup.remove(3)]);
+  await settle();
+  assert.deepStrictEqual(b.data.block_list, ["three"]);
+  assert.deepStrictEqual(popup.names(), ["one", "two", "three", "four"]); // no row moved under the pointer
+  await popup.add("five");
+  assert.deepStrictEqual(popup.names(), ["three", "five"]);
 });
 
 test("staff button is right when cookies are blocked", async () => {

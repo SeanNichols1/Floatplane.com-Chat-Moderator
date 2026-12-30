@@ -57,6 +57,8 @@ function sameName(a, b) {
   return normalize(a) === normalize(b);
 }
 
+let removing = Promise.resolve();
+
 async function renderBlockList() {
   const ul = document.getElementById("blockList");
   ul.textContent = "";
@@ -74,12 +76,18 @@ async function renderBlockList() {
     const remove = document.createElement("button");
     remove.textContent = "Remove";
     remove.style.marginLeft = "8px";
-    remove.onclick = async (e) => {
-      // second click of a double-click: the next row has moved under the pointer
-      if (e.detail > 1) return;
-      const current = await loadBlockList();
-      await saveBlockList(current.filter((name) => !sameName(name, item)));
-      await renderBlockList();
+    remove.onclick = async () => {
+      // The row stays until the list is drawn again. If it went away at once, the next name would move
+      // under the pointer, and a double-click would remove that one too.
+      remove.disabled = true;
+      remove.textContent = "Removed";
+      li.style.opacity = "0.5";
+      // one after the other, or quick clicks would each save a list that still has the other's name
+      removing = removing.then(async () => {
+        const current = await loadBlockList();
+        await saveBlockList(current.filter((name) => !sameName(name, item)));
+      });
+      await removing;
     };
     li.appendChild(remove);
     ul.appendChild(li);
@@ -91,6 +99,7 @@ async function addBlockItem() {
   const input = document.getElementById("blockInput");
   const value = (input.value || "").trim();
   if (!value) return;
+  await removing;
   const list = await loadBlockList();
   if (!list.some((name) => sameName(name, value))) list.push(value);
   await saveBlockList(list);
@@ -121,8 +130,7 @@ function setFilterOn(on) {
   // mirror into extension storage so content scripts can read it
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
     try {
-      // clear any previous reason message when user manually changes the setting
-      chrome.storage.local.set({ staff_filter_on: !!on, staff_filter_message: "" }, () => {
+      chrome.storage.local.set({ staff_filter_on: !!on }, () => {
         // update UI after storage saved
         updateFilterButtonUI();
         showStatusMessage(""); // clear status in popup immediately
@@ -221,14 +229,6 @@ if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged)
         filterOn = newVal;
         setCookie(FILTER_COOKIE, newVal ? "1" : "0", 365);
         updateFilterButtonUI();
-      }
-      if (changes.staff_filter_message) {
-        const message = changes.staff_filter_message.newValue || "";
-        if (message) {
-          showStatusMessage(message);
-        } else {
-          showStatusMessage("");
-        }
       }
     }
   });
