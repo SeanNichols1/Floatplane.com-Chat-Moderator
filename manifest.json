@@ -1,7 +1,7 @@
 {
   "name": "Floatplane.com Chat Moderator",
   "description": "Moderation for an unmoderated platform",
-  "version": "1.0",
+  "version": "2.0",
   "manifest_version": 3,
   "action": {
     "default_popup": "hello.html"
